@@ -1,0 +1,62 @@
+# ═══════════════════════════════════════════════════════
+# 上下文预算策略（当前为"影子账本"阶段：只统计，不参与裁剪）
+# 修改后无需重启：load_policy 会按文件 mtime 自动重新加载
+# ═══════════════════════════════════════════════════════
+context:
+  # 模型窗口未知时的兜底（保守值）
+  default_window: 32768
+  # Ollama 未显式配置 context_window 时的兜底（常见默认 num_ctx 很小）
+  ollama_default_window: 4096
+  # 安全边际 = window * safety_ratio
+  safety_ratio: 0.05
+  # 硬上限：estimated_prompt + output_reserve 不得超过 window * hard_limit_ratio
+  hard_limit_ratio: 0.95
+  # 水位线（占 window 的比例），阶段 1 起用于驱动裁剪
+  watermarks:
+    soft: 0.60
+    hard: 0.80
+    emergency: 0.92
+
+  # 启发式 token 估算参数（无真实 tokenizer 时使用；后续用 API usage 校准）
+  estimator:
+    cjk_per_char: 0.9      # 中文/日文/韩文字符
+    ascii_per_char: 0.28   # ASCII 与标点
+    per_message_overhead: 4
+    image_tokens: 256
+
+  # 模型窗口表：key 可以是 model 名、provider:model 或 provider
+  # window 为 null 表示运行时探测（Ollama 读 num_ctx，读不到用 ollama_default_window）
+  model_windows:
+    deepseek-chat:      {window: 65536,  max_output: 8192}
+    deepseek-reasoner:  {window: 65536,  max_output: 8192}
+    qwen-plus:          {window: 131072, max_output: 8192}
+    gpt-4o:             {window: 128000, max_output: 16384}
+    ollama:             {window: null,   max_output: 4096}
+
+  # 分档预算（phase 0 只用于估算 tier_guess 与预算报告）
+  tiers:
+    T1_SIMPLE:
+      system_budget: 2000
+      output_reserve: 1024
+      history_groups: 2
+      per_result_tokens: 600
+      max_turns: 6
+      skill_budget: 800
+      enable_summary: false
+    T2_STANDARD:
+      system_budget: 5000
+      output_reserve: 4096
+      history_groups: 3
+      per_result_tokens: 1200
+      max_turns: 15
+      skill_budget: 1500
+      enable_summary: true
+    T3_COMPLEX:
+      system_budget: 8000
+      output_reserve: 8192
+      history_groups: 5
+      per_result_tokens: 2000
+      max_turns: 30
+      skill_budget: 2500
+      enable_summary: true
+      use_planner: true
