@@ -20,8 +20,19 @@ always_inject:
   - copy_file_to_workspace
   - load_domain_skills
   - execute_command
+  - read_artifact
 
 tools:
+  read_artifact:
+    desc: 分页读取被上下文压缩的大工具结果原文。当工具返回信封（含 artifact_id 与 truncated=true）时，用本工具按 offset/limit 取回完整内容
+    params:
+      artifact_id: {type: str, desc: 信封中给出的 artifact_id}
+      offset: {type: int, optional: true, desc: 起始条目/行偏移，默认 0}
+      limit: {type: int, optional: true, desc: 每页条数/行数，默认 50，上限 200}
+    note: 大结果已保存在本地 artifact 仓库；优先用聚合/筛选工具拿结论，不必逐行读取
+    tier: 1
+    tags: [context, general]
+
   read_file:
     desc: 读取文件内容（可指定行范围），1-based
     params:

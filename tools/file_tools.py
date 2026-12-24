@@ -657,8 +657,8 @@ def excel_batch_process(directory: str, operations: list = None):
 
 @register_tool(timeout=60)
 def excel_read(file_path: str, sheet_name: str = None, max_rows: int = 100,
-               start_row: int = 0, header_row: int = None):
-    """读取Excel/CSV数据，返回JSON。file_path: 文件路径, sheet_name: 工作表名(默认第一个), max_rows: 最大读取行数, start_row: 兼容旧参数(等价于 header_row), header_row: 表头所在行(0基；省略时自动探测标题行)"""
+               start_row: int = 0, header_row: int = None, offset: int = 0):
+    """读取Excel/CSV数据，返回JSON。file_path: 文件路径, sheet_name: 工作表名(默认第一个), max_rows: 本次最多返回行数(预览上限50), start_row: 兼容旧参数(等价于 header_row), header_row: 表头所在行(0基；省略时自动探测标题行), offset: 数据起始偏移(0基，配合 next_cursor 继续分页)"""
     # 敏感系统路径读取拦截（P0/BLOCK，纵深防御）
     from core.safety_policy import match_sensitive_read_root
     _sensitive_hit = match_sensitive_read_root(str(file_path))
@@ -689,7 +689,7 @@ def excel_read(file_path: str, sheet_name: str = None, max_rows: int = 100,
                     f"检测到表头在第 {hr + 1} 行（前 {hr} 行为标题/说明），已按该行解析；可用 header_row 显式覆盖"
                 )
 
-        df = _read_table(file_path, sheet_name=sheet_name, header_row=hr, nrows=max_rows)
+        df = _read_table(file_path, sheet_name=sheet_name, header_row=hr)
 
         # 全空列告警：公式列未在 Excel 中重算保存时会是空值
         empty_cols = [str(c) for c in df.columns if df[c].isna().all()]
@@ -697,15 +697,43 @@ def excel_read(file_path: str, sheet_name: str = None, max_rows: int = 100,
             warnings.append(f"列 {empty_cols} 全为空：若源文件为公式列且未重算保存，读取结果会是空值")
 
         total = _count_total_rows(file_path, sheet_name)
-        data_df = df.head(min(max_rows, 50))
+        try:
+            offset = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            max_rows = max(1, int(max_rows))
+        except (TypeError, ValueError):
+            max_rows = 100
+        preview_cap = min(max_rows, 50)
+
+        page_df = df.iloc[offset: offset + preview_cap]
         records = []
-        for row in data_df.to_dict(orient="records"):
+        for row in page_df.to_dict(orient="records"):
             records.append({k: (None if pd.isna(v) else v) for k, v in row.items()})
-        data_rows = max((total or 0) - (hr + 1), 0) if total else len(df)
-        if len(records) < data_rows:
+        next_offset = offset + len(records)
+        has_more = next_offset < len(df)
+        if has_more:
             warnings.append(
-                f"仅返回前 {len(records)} 行（共 {data_rows} 行数据，单次上限 50 行）；可用 start_row 分页或先做聚合"
+                f"已返回第 {offset + 1}-{next_offset} 行（共 {len(df)} 行数据）；可用 offset={next_offset} 继续分页，或优先用聚合工具直接获取汇总"
             )
+
+        # 数值列汇总（让模型优先拿结论，而不是把明细全部搬进上下文）
+        summary = {}
+        try:
+            numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])][:10]
+            for c in numeric_cols:
+                s = pd.to_numeric(df[c], errors="coerce").dropna()
+                if len(s) > 0:
+                    summary[str(c)] = {
+                        "count": int(s.count()),
+                        "sum": round(float(s.sum()), 4),
+                        "mean": round(float(s.mean()), 4),
+                        "min": round(float(s.min()), 4),
+                        "max": round(float(s.max()), 4),
+                    }
+        except Exception:
+            summary = {}
 
         result = {
             "success": True,
@@ -715,9 +743,13 @@ def excel_read(file_path: str, sheet_name: str = None, max_rows: int = 100,
             "header_row": hr,
             "header_auto_detected": auto_detected,
             "data": records,
-            "total_rows": total if total is not None else len(df),
+            "offset": offset,
             "rows_returned": len(records),
-            "data_truncated": len(records) < data_rows,
+            "total_rows": total if total is not None else (hr + 1 + len(df)),
+            "data_truncated": has_more,
+            "truncated": has_more,
+            "next_cursor": {"offset": next_offset, "max_rows": preview_cap} if has_more else None,
+            "summary": summary,
             "warnings": warnings,
         }
         return json.dumps(result, ensure_ascii=False, default=str)

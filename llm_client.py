@@ -1926,12 +1926,35 @@ def call_llm_and_parse(engine, rs, state, user_message: str, step: int,
             get_logger().warning(f"token 估算失败(不影响主流程): {_tok_e}",
                                 trace_id=engine.trace_id, session_id=engine.session_id)
 
+        # ── 上下文预算阶段 2：工具结果信封（大结果→artifact，仅送给模型的副本压缩）──
+        _messages_for_llm = conversation_messages
+        try:
+            from core.context.envelope import apply_envelopes
+            _messages_for_llm, _env_stats = apply_envelopes(
+                conversation_messages,
+                session_id=getattr(engine, "session_id", "") or "",
+                provider=default_provider, model=default_model,
+                user_message=user_message,
+            )
+            if _env_stats:
+                _saved = sum(s["before_tokens"] - s["after_tokens"] for s in _env_stats)
+                get_logger().info(
+                    f"上下文预算-工具结果信封: 压缩 {len(_env_stats)} 条工具结果，节省约 {_saved} tokens",
+                    trace_id=engine.trace_id, session_id=engine.session_id,
+                )
+        except Exception as _env_e:
+            _messages_for_llm = conversation_messages
+            get_logger().warning(
+                f"工具结果信封失败(回退原始消息): {_env_e}",
+                trace_id=engine.trace_id, session_id=engine.session_id,
+            )
+
         # ── 上下文预算：影子账本（阶段 0，只统计不裁剪，任何异常不影响主流程）──
         try:
             from core.context.shadow import log_shadow_report
             log_shadow_report(
                 trace_id=engine.trace_id, session_id=engine.session_id, step=step,
-                messages=conversation_messages, tools_param=tools_param,
+                messages=_messages_for_llm, tools_param=tools_param,
                 provider=default_provider, model=default_model,
                 user_message=user_message,
             )
@@ -1942,7 +1965,7 @@ def call_llm_and_parse(engine, rs, state, user_message: str, step: int,
             )
 
         for chunk in stream_llm_response(
-            conversation_messages,
+            _messages_for_llm,
             call_seq=call_seq, _tools_param=tools_param,
             base_url=base_url, default_provider=default_provider,
             default_model=default_model, model_id=model_id,

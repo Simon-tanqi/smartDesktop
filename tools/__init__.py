@@ -73,6 +73,7 @@ from . import code_tools
 from . import search_tools
 from . import gui_tools
 from . import web_download
+from . import artifact_tools
 try:
     from core.tool_data_provider import tool_data_provider
 except ImportError as e:
