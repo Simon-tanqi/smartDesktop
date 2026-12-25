@@ -28,12 +28,18 @@ def build_system_prompt(mode: Optional[str] = None, tools: Any = None,
     """
     parts: List[str] = []
 
-    if mode:
+    if mode and mode != "default":
         parts.append(f"## 角色与模式\n{mode}")
 
     if tools:
         if isinstance(tools, str):
             parts.append(tools)
+        elif isinstance(tools, list) and tools and all(
+                isinstance(t, dict) and isinstance(t.get("function"), dict) for t in tools):
+            # 上下文预算瘦身：OpenAI tools schema 已随请求的 tools 参数发送，
+            # system prompt 里不再重复渲染每个工具的描述，只保留工具名清单。
+            names = [t["function"].get("name", "") for t in tools if t["function"].get("name")]
+            parts.append("## 当前可用工具\n" + ", ".join(names) + "\n（完整参数见 tools 定义）")
         elif isinstance(tools, list):
             lines = ["## 可用工具"]
             for t in tools:

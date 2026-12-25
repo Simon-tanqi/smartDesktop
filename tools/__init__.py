@@ -1,4 +1,5 @@
 """工具注册中心：统一工具注册、技能域加载与系统提示词构建。"""
+import os
 import threading
 import yaml
 from pathlib import Path
@@ -293,46 +294,182 @@ def remove_domain_from_session(session_id: str, domain: str):
         if session_id in _SESSION_DOMAINS:
             _SESSION_DOMAINS[session_id].discard(domain)
 
-def build_dynamic_system_prompt(domains: list[str] = None, persona_mode: str = None) -> str:
-    """拼接动态系统提示词：核心、安全、输出、技能、工具清单与角色模式"""
-    from logger import get_logger
-    core_prompt = _load_prompt("core.md")
-    output_prompt = _load_prompt("output.md")
-    safety_prompt = _load_prompt("safety.md")
-    
-    if not core_prompt:
-        print("[WARN] core.md 为空或不存在")
-    
+def _prompt_token_counter():
+    """上下文预算阶段3：借用 core.context 的新估算器做提示词预算。"""
+    try:
+        from core.context.token_counter import TokenCounter
+        return TokenCounter()
+    except Exception:
+        return None
+
+
+def _truncate_by_tokens(text: str, max_tokens: int, counter=None) -> str:
+    """按 token 上限截断文本并附截断标记。"""
+    if not text or max_tokens <= 0:
+        return ""
+    if counter is None:
+        return text[:max(0, int(max_tokens)) * 4]
+    if counter.count_text(text) <= max_tokens:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if counter.count_text(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = text[:lo].rstrip()
+    return (cut + "\n…（内容已按预算截断）") if cut else ""
+
+
+def _select_task_hints(domains, counter=None, budget_tokens: int = 800) -> str:
+    """P1 任务类型附加提示：按已加载域从 prompts/task_hints.yaml 选择并限预算。"""
+    if not domains:
+        return ""
+    path = PROMPTS_DIR / "task_hints.yaml"
+    if not path.exists():
+        return ""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return ""
+    loaded = set(domains or [])
+    picked = []
+    for _name, item in (data.get("hints") or {}).items():
+        if not isinstance(item, dict):
+            continue
+        if any(d in loaded for d in (item.get("domains") or [])):
+            text = str(item.get("text") or "").strip()
+            if text:
+                picked.append(text)
+    if not picked:
+        return ""
+    text = "\n".join(picked)
+    if counter is not None and counter.count_text(text) > budget_tokens:
+        text = _truncate_by_tokens(text, budget_tokens, counter)
+    return "## 任务要点\n" + text
+
+
+def _load_skill_prompts_budgeted(domains, counter=None, budget_tokens: int = 1500) -> list[str]:
+    """P2 领域技能提示词：去重 + 按预算截断（均分给各域）。"""
+    if not domains or budget_tokens <= 0:
+        return []
+    seen = set()
+    items = []
+    for d in domains:
+        sp = get_skill_prompt(d)
+        if sp and sp not in seen:
+            seen.add(sp)
+            items.append((d, sp))
+    if not items:
+        return []
+    if counter is not None and sum(counter.count_text(sp) for _, sp in items) > budget_tokens:
+        per = max(60, (budget_tokens - 24 * len(items)) // len(items))
+        out = []
+        for d, sp in items:
+            cut = _truncate_by_tokens(sp, per, counter)
+            if cut:
+                out.append(f"## 技能域：{d}\n{cut}")
+        return out
+    return [f"## 技能域：{d}\n{sp}" for d, sp in items]
+
+
+def _domain_catalog_line(loaded=None, counter=None) -> str:
+    """工具目录：只列出尚未加载的域（避免与 tools schema 重复渲染工具描述）。"""
+    try:
+        all_domains = sorted(tool_data_provider.get_all_domains())
+    except Exception:
+        return ""
+    loaded_set = set(loaded or [])
+    unloaded = [d for d in all_domains if d not in loaded_set]
+    if not unloaded:
+        return ""
+    line = "可按需通过 load_domain_skills 加载的工具域：" + ", ".join(unloaded)
+    if counter is not None and counter.count_text(line) > 150:
+        line = _truncate_by_tokens(line, 150, counter)
+    return line
+
+
+def _build_legacy_system_prompt(domains, persona_mode) -> str:
+    """旧版全量提示词（CONTEXT_PROMPT_LAYER=legacy 回退用）。"""
+    core_prompt = _load_prompt("legacy/core.md") or _load_prompt("core.md")
+    output_prompt = _load_prompt("legacy/output.md") or _load_prompt("output.md")
+    safety_prompt = _load_prompt("legacy/safety.md") or _load_prompt("safety.md")
     tool_list = tool_data_provider.build_system_prompt_tool_list(domains)
-    
-    persona_prompt = ""
-    if persona_mode:
-        persona_prompt = _load_prompt(f"modes/{persona_mode}.md")
-    
-    skill_prompts = []
-    if domains:
-        for d in domains:
-            sp = get_skill_prompt(d)
-            if sp:
-                skill_prompts.append(sp)
-    
-    # 静态部分（core / safety / output）放在前缀，动态部分（技能、工具清单、角色模式）
-    # 固定在尾部：不同轮次之间前缀保持稳定，利于 LLM API 的前缀缓存命中
-    parts = []
-    if core_prompt:
-        parts.append(core_prompt)
-    if safety_prompt:
-        parts.append(safety_prompt)
-    if output_prompt:
-        parts.append(output_prompt)
-    if skill_prompts:
-        parts.extend(skill_prompts)
+    persona_prompt = _load_prompt(f"modes/{persona_mode}.md") if persona_mode else ""
+    skill_prompts = [sp for d in (domains or []) if (sp := get_skill_prompt(d))]
+    parts = [p for p in (core_prompt, safety_prompt, output_prompt) if p]
+    parts.extend(skill_prompts)
     if tool_list:
         parts.append(tool_list)
     if persona_prompt:
         parts.append(f"## 角色模式：{persona_mode}\n{persona_prompt}")
-    
     return "\n\n---\n\n".join(parts)
+
+
+def _build_slim_system_prompt(domains=None, persona_mode=None, tier=None) -> str:
+    """新版分层瘦身提示词：P0 静态核心 + P1 任务要点 + P2 技能域（按预算） + 域目录。"""
+    domains = list(domains or [])
+    counter = _prompt_token_counter()
+    core_prompt = _load_prompt("core.md")
+    if not core_prompt:
+        print("[WARN] core.md 为空或不存在")
+    safety_prompt = _load_prompt("safety.md")
+    output_prompt = _load_prompt("output.md")
+
+    tier_name = tier or ("T3_COMPLEX" if len(set(domains)) >= 2 else "T2_STANDARD")
+    system_budget, skill_budget = 5000, 1500
+    try:
+        from core.context.policy import load_policy
+        spec = load_policy().tiers.get(tier_name)
+        if spec is not None:
+            system_budget = int(spec.system_budget or 5000)
+            skill_budget = int(spec.skill_budget or 1500)
+    except Exception:
+        pass
+
+    p0 = "\n\n---\n\n".join(p for p in (core_prompt, safety_prompt, output_prompt) if p)
+    p0_cap = max(800, min(2000, system_budget - 1200))
+    if counter is not None and counter.count_text(p0) > p0_cap:
+        p0 = _truncate_by_tokens(p0, p0_cap, counter)
+
+    used = counter.count_text(p0) if counter is not None else 0
+    hints = _select_task_hints(domains, counter, min(800, max(0, system_budget - used)))
+    used += counter.count_text(hints) if counter is not None else 0
+    effective_skill_budget = min(skill_budget, max(0, system_budget - used - 120))
+    skill_parts = _load_skill_prompts_budgeted(domains, counter, effective_skill_budget)
+    used += sum(counter.count_text(s) for s in skill_parts) if counter is not None else 0
+    catalog = _domain_catalog_line(loaded=domains, counter=counter)
+    if counter is not None and used + counter.count_text(catalog) > system_budget:
+        catalog = ""
+
+    persona_prompt = ""
+    if persona_mode:
+        persona_prompt = _load_prompt(f"modes/{persona_mode}.md")
+        if persona_prompt and counter is not None and used + counter.count_text(catalog) + counter.count_text(persona_prompt) > system_budget:
+            budget_left = max(0, system_budget - used - counter.count_text(catalog) - 20)
+            persona_prompt = _truncate_by_tokens(persona_prompt, budget_left, counter)
+
+    parts = [p for p in (p0, hints) if p]
+    parts.extend(skill_parts)
+    if catalog:
+        parts.append(catalog)
+    if persona_prompt:
+        parts.append(f"## 角色模式：{persona_mode}\n{persona_prompt}")
+    return "\n\n---\n\n".join(parts)
+
+
+def build_dynamic_system_prompt(domains: list[str] = None, persona_mode: str = None,
+                                tier: str = None) -> str:
+    """拼接动态系统提示词。
+
+    默认使用分层瘦身版（P0 核心/安全/输出 + P1 任务要点 + P2 技能域预算 + 域目录），
+    设置环境变量 CONTEXT_PROMPT_LAYER=legacy 可回退旧版全量提示词做 A/B。
+    """
+    layer = str(os.environ.get("CONTEXT_PROMPT_LAYER", "v2")).strip().lower() or "v2"
+    if layer == "legacy":
+        return _build_legacy_system_prompt(domains, persona_mode)
+    return _build_slim_system_prompt(domains, persona_mode, tier)
 
 
 def build_tools_param(loaded_domains: list[str] = None) -> list[dict] | None:
