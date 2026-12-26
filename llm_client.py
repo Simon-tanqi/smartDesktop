@@ -633,12 +633,16 @@ def _ollama_call_stream(messages, model, trace_id="", tools=None, response_forma
                 input_summary=str(messages)[:200],
                 output_summary=full_content[:200]
             )
-            yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls}
+            usage_obj = {}
+            if data.get("prompt_eval_count") is not None or data.get("eval_count") is not None:
+                usage_obj = {"prompt_eval_count": data.get("prompt_eval_count"), "eval_count": data.get("eval_count")}
+            yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls, "usage": usage_obj}
             return
 
         full_content = ""
         full_reasoning = ""
         accumulated_tool_calls = {}
+        stream_usage = {}
 
         for line in response.iter_lines(decode_unicode=True):
             if not line.strip():
@@ -676,6 +680,11 @@ def _ollama_call_stream(messages, model, trace_id="", tools=None, response_forma
             yield {"type": "chunk", "content": content_chunk, "reasoning": reasoning_chunk}
 
             if chunk.get("done"):
+                if chunk.get("prompt_eval_count") is not None or chunk.get("eval_count") is not None:
+                    stream_usage = {
+                        "prompt_eval_count": chunk.get("prompt_eval_count"),
+                        "eval_count": chunk.get("eval_count"),
+                    }
                 break
 
         if accumulated_tool_calls:
@@ -727,7 +736,7 @@ def _ollama_call_stream(messages, model, trace_id="", tools=None, response_forma
             )
         except Exception:
             pass
-        yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls}
+        yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls, "usage": stream_usage}
     except Exception as e:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         error_detail = str(e)
@@ -905,6 +914,9 @@ def _openai_compatible_call_stream(messages, model, api_key, base_url,
         "max_tokens": 4096,
         "stream": stream,
     }
+    if stream and str(os.environ.get("SMARTDESKTOP_STREAM_USAGE", "1")).strip().lower() not in ("0", "false", "off"):
+        # 让 OpenAI 兼容服务在流式最后一块返回 usage（prompt_tokens 用于校准估算器）
+        payload["stream_options"] = {"include_usage": True}
     if tools:
         payload["tools"] = tools
     if response_format:
@@ -963,12 +975,14 @@ def _openai_compatible_call_stream(messages, model, api_key, base_url,
                 )
             except Exception:
                 pass
-            yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls}
+            usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls, "usage": usage_obj}
             return
 
         full_content = ""
         full_reasoning = ""
         accumulated_tool_calls = {}
+        stream_usage = {}
         max_duration = 300
 
         for line in response.iter_lines(decode_unicode=True):
@@ -984,6 +998,8 @@ def _openai_compatible_call_stream(messages, model, api_key, base_url,
             except json.JSONDecodeError:
                 continue
 
+            if isinstance(chunk.get("usage"), dict) and chunk.get("usage"):
+                stream_usage = chunk["usage"]
             choices = chunk.get("choices", [])
             if not choices:
                 continue
@@ -1062,7 +1078,7 @@ def _openai_compatible_call_stream(messages, model, api_key, base_url,
             )
         except Exception:
             pass
-        yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls}
+        yield {"type": "result", "content": full_content, "reasoning_content": full_reasoning, "tool_calls": native_tool_calls, "usage": stream_usage}
 
     except Exception as e:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -1569,6 +1585,7 @@ def stream_llm_response(messages: List[Dict[str, Any]], system_prompt: str = "",
         full_content = ""
         full_reasoning = ""
         retry_needed = False
+        stream_usage = None
 
         try:
             api_key = get_api_key(model_id)
@@ -1608,6 +1625,7 @@ def stream_llm_response(messages: List[Dict[str, Any]], system_prompt: str = "",
                     if chunk.get("type") == "result":
                         full_content = chunk.get("content", full_content)
                         full_reasoning = chunk.get("reasoning_content", full_reasoning)
+                        stream_usage = chunk.get("usage") or {}
 
                         # ✅ 提前返回前记录 LLM 调用日志,防止跳过 for 循环后的日志写入
                         elapsed = int((time.perf_counter() - t0) * 1000)
@@ -1641,11 +1659,23 @@ def stream_llm_response(messages: List[Dict[str, Any]], system_prompt: str = "",
                                                  trace_id=trace_id, session_id=session_id)
                         turn_state.child_turn += 1
 
+                        # 真实 usage 回灌：校准 TokenCounter 估算（失败不影响主流程）
+                        try:
+                            from core.context.usage import record_stream_usage
+                            record_stream_usage(
+                                stream_usage, messages, tools_param,
+                                provider=default_provider, model=default_model,
+                                trace_id=trace_id, session_id=session_id,
+                            )
+                        except Exception:
+                            pass
+
                         yield {
                             "type": "result",
                             "content": full_content,
                             "reasoning": full_reasoning,
                             "tool_calls": chunk.get("tool_calls", []),  # ✅ 透传原生 tool_calls
+                            "usage": stream_usage,
                         }
                         return
 
@@ -1748,7 +1778,16 @@ def stream_llm_response(messages: List[Dict[str, Any]], system_prompt: str = "",
                 get_logger().warning(f"log_llm_call 异常(已忽略,不影响主流程): {_llm_log_err}",
                                      trace_id=trace_id, session_id=session_id)
             turn_state.child_turn += 1
-            yield {"content": full_content, "reasoning_content": full_reasoning, "reasoning_trace": reasoning_trace}
+            try:
+                from core.context.usage import record_stream_usage
+                record_stream_usage(
+                    stream_usage, messages, tools_param,
+                    provider=default_provider, model=default_model,
+                    trace_id=trace_id, session_id=session_id,
+                )
+            except Exception:
+                pass
+            yield {"content": full_content, "reasoning_content": full_reasoning, "reasoning_trace": reasoning_trace, "usage": stream_usage or {}}
             return
 
         except Exception as e:
