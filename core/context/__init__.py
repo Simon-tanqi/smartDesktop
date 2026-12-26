@@ -6,6 +6,10 @@
 from .policy import ContextPolicy, TierSpec, ModelWindowSpec, load_policy, resolve_window
 from .token_counter import TokenCounter, TokenCalibrator, make_counter
 from .budget import Tier, BudgetBreakdown, compute_budget, resolve_tier, watermark_state
+from .artifacts import ArtifactStore
+from .envelope import apply_envelopes, build_envelope
+from .manager import ContextBudgetManager, PreparedContext
+from .task_state import TaskState
 from .shadow import build_shadow_report, log_shadow_report
 
 __all__ = [
@@ -13,4 +17,6 @@ __all__ = [
     "TokenCounter", "TokenCalibrator", "make_counter",
     "Tier", "BudgetBreakdown", "compute_budget", "resolve_tier", "watermark_state",
     "build_shadow_report", "log_shadow_report",
+    "ArtifactStore", "apply_envelopes", "build_envelope",
+    "ContextBudgetManager", "PreparedContext", "TaskState",
 ]

@@ -1864,92 +1864,85 @@ def call_llm_and_parse(engine, rs, state, user_message: str, step: int,
             from core.agent_state import inject_memory_if_needed
             conversation_messages = inject_memory_if_needed(conversation_messages, layered_cache)
 
-        # ── Token 估算与上下文窗口管理(使用 conversation_messages) ──
-        try:
-            from memory.compressor import estimate_messages_tokens, compress_messages
-            UNIFIED_THRESHOLD = (engine.MAX_CONTEXT_TOKENS - engine.SAFETY_MARGIN
-                                 if engine.COMPRESSOR_ENABLED else float("inf"))
-            total_tokens = estimate_messages_tokens(conversation_messages)
-            layer_flags = []
-
-            # ── Layer 1: 轻量压缩(压缩思考摘要,~ms 级) ──
-            if total_tokens > UNIFIED_THRESHOLD:
-                get_logger().warning(
-                    f"Token 预算超限 ({total_tokens}/{UNIFIED_THRESHOLD}),Layer1: 压缩思考摘要",
-                    trace_id=engine.trace_id, session_id=engine.session_id
-                )
-                if _thinking_summaries:
-                    _thinking_summaries = inline_compress(_thinking_summaries)
-                total_tokens = estimate_messages_tokens(conversation_messages)
-                layer_flags.append("L1")
-
-            # ── Layer 2: 中量压缩(压缩工具历史,~ms 级) ──
-            if total_tokens > UNIFIED_THRESHOLD:
-                get_logger().warning(
-                    f"Token 预算仍超限 ({total_tokens}/{UNIFIED_THRESHOLD}),Layer2: 压缩工具历史",
-                    trace_id=engine.trace_id, session_id=engine.session_id
-                )
-                if len(_tool_call_history) > 5:
-                    _tool_call_history[:] = _tool_call_history[-5:]
-                for tc in _tool_call_history:
-                    if tc.get("result") and isinstance(tc["result"], str) and len(tc["result"]) > 200:
-                        tc["result"] = tc["result"][:200] + "..."
-                total_tokens = estimate_messages_tokens(conversation_messages)
-                layer_flags.append("L2")
-
-            # ── Layer 3: 重量压缩(压缩 conversation_messages 历史轮次,~10ms 级) ──
-            _skip_l3 = getattr(engine, '_is_first_recovery_turn', False)
-            if total_tokens > UNIFIED_THRESHOLD and not _skip_l3:
-                get_logger().warning(
-                    f"Token 预算仍超限 ({total_tokens}/{UNIFIED_THRESHOLD}),Layer3: 压缩消息历史",
-                    trace_id=engine.trace_id, session_id=engine.session_id
-                )
-                conversation_messages = compress_messages(conversation_messages, target_tokens=UNIFIED_THRESHOLD,
-            session_id=engine.session_id, trace_id=engine.trace_id,
-            max_result_chars=engine.MAX_RESULT_CHARS)
-                layer_flags.append("L3")
-            if _skip_l3:
-                get_logger().info(
-                    f"恢复首轮：跳过 Layer 3 压缩以保留完整对话历史（共 {len(conversation_messages)} 条消息）",
-                    trace_id=engine.trace_id, session_id=engine.session_id
-                )
-                engine._is_first_recovery_turn = False
-
-            if layer_flags:
-                get_logger().info(
-                    f"Token 预算压缩完成,触发层级: {'→'.join(layer_flags)},最终 token: {total_tokens}",
-                    trace_id=engine.trace_id, session_id=engine.session_id
-                )
-        except ImportError:
-            pass
-        except Exception as _tok_e:
-            get_logger().warning(f"token 估算失败(不影响主流程): {_tok_e}",
-                                trace_id=engine.trace_id, session_id=engine.session_id)
-
-        # ── 上下文预算阶段 2：工具结果信封（大结果→artifact，仅送给模型的副本压缩）──
+        # ── 上下文预算：v2 流水线（默认）；CONTEXT_BUDGET_MODE=legacy 回退旧 L1/L2/L3 ──
         _messages_for_llm = conversation_messages
-        try:
-            from core.context.envelope import apply_envelopes
-            _messages_for_llm, _env_stats = apply_envelopes(
-                conversation_messages,
-                session_id=getattr(engine, "session_id", "") or "",
-                provider=default_provider, model=default_model,
-                user_message=user_message,
-            )
-            if _env_stats:
-                _saved = sum(s["before_tokens"] - s["after_tokens"] for s in _env_stats)
-                get_logger().info(
-                    f"上下文预算-工具结果信封: 压缩 {len(_env_stats)} 条工具结果，节省约 {_saved} tokens",
+        _budget_mode = str(os.environ.get("CONTEXT_BUDGET_MODE", "v2")).strip().lower() or "v2"
+        if _budget_mode == "legacy":
+            # 旧版三层压缩（仅回退用）
+            try:
+                from memory.compressor import estimate_messages_tokens, compress_messages
+                UNIFIED_THRESHOLD = (engine.MAX_CONTEXT_TOKENS - engine.SAFETY_MARGIN
+                                     if engine.COMPRESSOR_ENABLED else float("inf"))
+                total_tokens = estimate_messages_tokens(conversation_messages)
+                layer_flags = []
+                if total_tokens > UNIFIED_THRESHOLD:
+                    if _thinking_summaries:
+                        _thinking_summaries = inline_compress(_thinking_summaries)
+                    total_tokens = estimate_messages_tokens(conversation_messages)
+                    layer_flags.append("L1")
+                if total_tokens > UNIFIED_THRESHOLD:
+                    if len(_tool_call_history) > 5:
+                        _tool_call_history[:] = _tool_call_history[-5:]
+                    for tc in _tool_call_history:
+                        if tc.get("result") and isinstance(tc["result"], str) and len(tc["result"]) > 200:
+                            tc["result"] = tc["result"][:200] + "..."
+                    total_tokens = estimate_messages_tokens(conversation_messages)
+                    layer_flags.append("L2")
+                _skip_l3 = getattr(engine, "_is_first_recovery_turn", False)
+                if total_tokens > UNIFIED_THRESHOLD and not _skip_l3:
+                    conversation_messages = compress_messages(conversation_messages, target_tokens=UNIFIED_THRESHOLD,
+                        session_id=engine.session_id, trace_id=engine.trace_id,
+                        max_result_chars=engine.MAX_RESULT_CHARS)
+                    layer_flags.append("L3")
+                if _skip_l3:
+                    engine._is_first_recovery_turn = False
+                if layer_flags:
+                    get_logger().info(
+                        f"Token 预算压缩完成(legacy),触发层级: {'→'.join(layer_flags)}",
+                        trace_id=engine.trace_id, session_id=engine.session_id,
+                    )
+            except ImportError:
+                pass
+            except Exception as _tok_e:
+                get_logger().warning(f"token 估算失败(legacy,不影响主流程): {_tok_e}",
+                                    trace_id=engine.trace_id, session_id=engine.session_id)
+            try:
+                from core.context.envelope import apply_envelopes
+                _messages_for_llm, _env_stats = apply_envelopes(
+                    conversation_messages,
+                    session_id=getattr(engine, "session_id", "") or "",
+                    provider=default_provider, model=default_model,
+                    user_message=user_message,
+                )
+            except Exception as _env_e:
+                _messages_for_llm = conversation_messages
+                get_logger().warning(
+                    f"工具结果信封失败(legacy,回退原始消息): {_env_e}",
                     trace_id=engine.trace_id, session_id=engine.session_id,
                 )
-        except Exception as _env_e:
-            _messages_for_llm = conversation_messages
-            get_logger().warning(
-                f"工具结果信封失败(回退原始消息): {_env_e}",
-                trace_id=engine.trace_id, session_id=engine.session_id,
-            )
+        else:
+            try:
+                from core.context.manager import ContextBudgetManager
+                _prepared = ContextBudgetManager().prepare(
+                    conversation_messages, tools_param,
+                    session_id=getattr(engine, "session_id", "") or "",
+                    provider=default_provider, model=default_model,
+                    user_message=user_message,
+                )
+                _messages_for_llm = _prepared.messages
+                if _prepared.actions:
+                    get_logger().info(
+                        f"上下文预算-裁剪: {_prepared.actions} | tokens {_prepared.report.get('before_tokens')}"
+                        f"→{_prepared.report.get('after_tokens')} | 水位 {_prepared.report.get('watermark')}",
+                        trace_id=engine.trace_id, session_id=engine.session_id,
+                    )
+            except Exception as _budget_exc:
+                _messages_for_llm = conversation_messages
+                get_logger().warning(
+                    f"上下文预算流水线失败(回退原始消息): {_budget_exc}",
+                    trace_id=engine.trace_id, session_id=engine.session_id,
+                )
 
-        # ── 上下文预算：影子账本（阶段 0，只统计不裁剪，任何异常不影响主流程）──
         try:
             from core.context.shadow import log_shadow_report
             log_shadow_report(
